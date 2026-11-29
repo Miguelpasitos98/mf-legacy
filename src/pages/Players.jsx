@@ -3908,7 +3908,8 @@ export default function Players() {
         )}
 
         <TacticalRolesAutomationModal open={tacticalRoleAutoOpen} players={players}
-          onClose={() => setTacticalRoleAutoOpen(false)} />
+          onClose={() => setTacticalRoleAutoOpen(false)}
+          onViewGrouped={() => { setTacticalRoleAutoOpen(false); navigateFromStats("/players?view=description"); }} />
 
         {/* IMPORTADOR DE ROLES POR ID FM26; independiente del importador de atributos */}
         <TacticalRoleImportModal open={tacticalRoleImportOpen} initialFile={tacticalRoleInitialFile}
