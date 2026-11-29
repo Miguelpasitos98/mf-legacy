@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { CheckCheck, Loader2, ShieldCheck, Sparkles, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { base44 } from "@/api/base44Client";
+import { RECORD_KEYS } from "@/api/recordQueries";
+import { patchTacticalRoleCacheRows } from "@/utils/tacticalRoleCachePatch.mjs";
 import { PLAYER_DESCRIPTIONS } from "@/components/players/playerFormShared";
 import { evaluateTacticalRoles, hasTacticalRole, needsTacticalRoles, TACTICAL_AUTO_VERSION } from "@/utils/tacticalRoleAutoAssign.mjs";
 import { preferredFmAttributeEdition, fm27VisibleAttributes } from "@/utils/fmEditionAttributes.mjs";
@@ -14,7 +16,7 @@ const midfieldReviewCandidate = player => hasTacticalRole(player) && ["CM","CDM"
 const roleCandidate = player => needsTacticalRoles(player) || fm27ReplacementCandidate(player) || midfieldReviewCandidate(player);
 const rolesSnapshot = player => JSON.stringify({roles:player?.tactical_roles||[],description:player?.description||""});
 
-export default function TacticalRolesAutomationModal({ open, players=[], onClose }) {
+export default function TacticalRolesAutomationModal({ open, players=[], onClose, onViewGrouped }) {
   const queryClient = useQueryClient();
   const [seasonData,setSeasonData] = useState([]);
   const [loading,setLoading] = useState(false);
@@ -22,6 +24,7 @@ export default function TacticalRolesAutomationModal({ open, players=[], onClose
   const [selected,setSelected] = useState([]);
   const [progress,setProgress] = useState({done:0,total:0});
   const [notice,setNotice] = useState("");
+  const [savedCount,setSavedCount] = useState(0);
   const [error,setError] = useState("");
   const [search,setSearch] = useState("");
   const candidates=useMemo(()=>players.filter(roleCandidate),[players]);
@@ -42,7 +45,7 @@ export default function TacticalRolesAutomationModal({ open, players=[], onClose
   useEffect(()=>{
     if(!open)return;
     let active=true;
-    setError("");setNotice("");setSeasonData([]);setSearch("");setProgress({done:0,total:0});
+    setError("");setNotice("");setSavedCount(0);setSeasonData([]);setSearch("");setProgress({done:0,total:0});
     setLoading(true);
     (async()=>{
       // La base puede contener miles de jugadores. No bloqueamos toda la ventana
@@ -74,9 +77,10 @@ export default function TacticalRolesAutomationModal({ open, players=[], onClose
     if(saving||loading)return;
     const chosen=eligible.filter(p=>selected.includes(p.player_id));
     if(!chosen.length)return;
-    setSaving(true);setError("");setNotice("");setProgress({done:0,total:chosen.length});
+    setSaving(true);setError("");setNotice("");setSavedCount(0);setProgress({done:0,total:chosen.length});
     const batchId="auto-roles-"+new Date().toISOString().replace(/[^0-9]/g,"").slice(0,14);
     let updated=0,protectedCount=0,failed=0;
+    const verifiedPatches=new Map();
     try{
       for(const [index,proposal] of chosen.entries()){
         try{
@@ -103,14 +107,24 @@ export default function TacticalRolesAutomationModal({ open, players=[], onClose
           });
           const verified=await base44.entities.Player.get(proposal.player_id);
           if(JSON.stringify(verified?.tactical_roles)!==JSON.stringify(proposal.roles))throw Error("La verificación posterior no coincide");
-          await base44.entities.TacticalRoleAutoAudit.update(audit.id,{status:"applied"});
+          // Only verified writes enter the shared cache. Other player fields stay untouched.
+          verifiedPatches.set(String(proposal.player_id),{tactical_roles:proposal.roles,description:proposal.roles[0].name});
           updated++;
+          try {await base44.entities.TacticalRoleAutoAudit.update(audit.id,{status:"applied"});}
+          catch(auditError){setError(current=>current||"Roles guardados, pero hay un registro de auditoría pendiente: "+auditError.message);}
         }catch(caught){
           failed++;setError(current=>current||"Algunos jugadores no pudieron guardarse: "+caught.message);
         }finally{setProgress({done:index+1,total:chosen.length});}
       }
-      await queryClient.invalidateQueries({queryKey:["mf-legacy","Player"]});
-      setNotice(updated+" jugadores adjudicados y verificados · "+protectedCount+" protegidos · "+failed+" errores. La base FM26/FM27 y las estadísticas FotMob no se han modificado.");
+      // The Players page uses RECORD_KEYS.Player (["mf-legacy","players"]), not ["mf-legacy","Player"].
+      // Patch verified writes immediately so grouping by principal role updates without a reload.
+      if(verifiedPatches.size){
+        queryClient.setQueryData(RECORD_KEYS.Player,rows=>patchTacticalRoleCacheRows(rows,verifiedPatches));
+        try {await queryClient.invalidateQueries({queryKey:RECORD_KEYS.Player,exact:true});}
+        catch(refreshError){setError(current=>current||"Los roles están guardados, pero no se pudo refrescar la lista: "+refreshError.message);}
+      }
+      setSavedCount(updated);
+      setNotice(updated+" jugadores guardados y verificados · "+protectedCount+" protegidos · "+failed+" errores. "+(updated?"Puedes verlos agrupados por rol principal. ":"")+"Los atributos FM y estadísticas FotMob no se han modificado.");
     }finally{setSaving(false);}
   };
 
@@ -162,6 +176,7 @@ export default function TacticalRolesAutomationModal({ open, players=[], onClose
         <p className="flex items-center gap-2 text-xs text-slate-500"><ShieldCheck size={15}/> {saving?progress.done+" / "+progress.total:"Solo roles y descripción principal"} · Registro auditable</p>
         <div className="flex gap-2">
           <button type="button" disabled={saving} onClick={onClose} className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-bold">Cerrar</button>
+          {savedCount>0&&<button type="button" disabled={saving} onClick={onViewGrouped} className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-100">Ver jugadores agrupados ({savedCount})</button>}
           <button type="button" onClick={apply} disabled={loading||saving||selectedCount===0}
             className="flex items-center gap-2 rounded-lg bg-[#003399] px-4 py-2 text-xs font-extrabold text-white disabled:opacity-40">
             {saving?<Loader2 size={15} className="animate-spin"/>:<CheckCheck size={15}/>}
